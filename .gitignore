@@ -1,0 +1,19 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python caches & local artifacts
+__pycache__/
+*.py[cod]
+*.db
+.venv/
+
+# Platform & editor files
+.vercel/
+.DS_Store
+Thumbs.db
