@@ -18,6 +18,8 @@ logger = logging.getLogger("portfolio.contact")
 
 EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+DEFAULT_RECIPIENT = "sahilshinde352007@gmail.com"
+DEFAULT_RESEND_FROM = "Portfolio Contact <onboarding@resend.dev>"
 
 
 def load_local_env() -> None:
@@ -39,8 +41,11 @@ load_local_env()
 
 
 def _clean_env(name: str, default: str = "") -> str:
-    raw = os.environ.get(name, default)
-    return raw.strip().strip('"').strip("'")
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    cleaned = raw.strip().strip('"').strip("'")
+    return cleaned if cleaned else default
 
 
 def _normalize_host(raw_host: str) -> str:
@@ -60,15 +65,33 @@ def _normalize_password(host: str, password: str) -> str:
     return password
 
 
+def _normalize_resend_key(raw_key: str) -> str:
+    key = raw_key.strip()
+    if key.lower().startswith("bearer "):
+        key = key[7:].strip()
+    if key == "re_xxxxxxxxxxxxxxxxx":
+        return ""
+    return key
+
+
+def _sanitize_error_text(raw_text: str) -> str:
+    """Redact potential API keys, emails, or control characters from diagnostic messages."""
+    text = " ".join((raw_text or "").splitlines()).strip()
+    text = re.sub(r"re_[A-Za-z0-9_]+", "[REDACTED_KEY]", text)
+    text = re.sub(r"Bearer\s+\S+", "Bearer [REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", text)
+    return text[:180]
+
+
 def get_delivery_config() -> dict:
     host = _normalize_host(_clean_env("SMTP_HOST"))
     port_raw = _clean_env("SMTP_PORT", "587")
     user = _clean_env("SMTP_USER")
     raw_password = _clean_env("SMTP_PASSWORD")
     password = _normalize_password(host, raw_password)
-    recipient = _clean_env("CONTACT_RECIPIENT_EMAIL", "sahilshinde352007@gmail.com")
-    resend_api_key = _clean_env("RESEND_API_KEY")
-    resend_from = _clean_env("RESEND_FROM_EMAIL", "Portfolio Contact <onboarding@resend.dev>")
+    recipient = _clean_env("CONTACT_RECIPIENT_EMAIL", DEFAULT_RECIPIENT)
+    resend_api_key = _normalize_resend_key(_clean_env("RESEND_API_KEY"))
+    resend_from = _clean_env("RESEND_FROM_EMAIL", DEFAULT_RESEND_FROM)
 
     try:
         port = int(port_raw)
@@ -104,31 +127,61 @@ def get_delivery_config() -> dict:
 
 
 class DeliveryStageError(Exception):
-    """Carries a safe delivery stage label without exposing credentials or PII."""
+    """Carries a safe delivery stage label and HTTP status without exposing secrets or PII."""
 
-    def __init__(self, stage: str, public_message: str, error_type: str, code: int | None = None):
+    def __init__(
+        self,
+        stage: str,
+        public_message: str,
+        error_type: str,
+        code: int | None = None,
+        http_status: int = status.HTTP_502_BAD_GATEWAY,
+        safe_detail: str = "",
+    ):
         super().__init__(public_message)
         self.stage = stage
         self.public_message = public_message
         self.error_type = error_type
         self.code = code
+        self.http_status = http_status
+        self.safe_detail = safe_detail
+
+
+def _parse_resend_error(exc: urllib.error.HTTPError) -> tuple[str, str]:
+    """Extract safe error name and sanitized message from a Resend HTTPError body."""
+    try:
+        raw_body = exc.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return ("", "")
+
+    try:
+        parsed = json.loads(raw_body)
+        if isinstance(parsed, dict):
+            err_name = _sanitize_error_text(str(parsed.get("name", "")))
+            err_msg = _sanitize_error_text(str(parsed.get("message", "")))
+            return (err_name, err_msg)
+    except Exception:
+        pass
+
+    return ("", _sanitize_error_text(raw_body))
 
 
 def send_via_resend(payload: "ContactRequest", cfg: dict) -> None:
     """Deliver contact email over HTTPS via Resend API."""
     stage = "resend_prepare"
     try:
+        safe_subject = " ".join(payload.subject.splitlines()).strip()
         body = json.dumps(
             {
                 "from": cfg["resend_from"],
                 "to": [cfg["recipient"]],
                 "reply_to": payload.email,
-                "subject": f"[Portfolio Contact] {payload.subject}",
+                "subject": f"[Portfolio Contact] {safe_subject}",
                 "text": (
                     f"New message from your developer portfolio\n\n"
                     f"Name: {payload.name}\n"
                     f"Email: {payload.email}\n"
-                    f"Subject: {payload.subject}\n\n"
+                    f"Subject: {safe_subject}\n\n"
                     f"Message:\n{payload.message}\n"
                 ),
             }
@@ -142,29 +195,46 @@ def send_via_resend(payload: "ContactRequest", cfg: dict) -> None:
             headers={
                 "Authorization": f"Bearer {cfg['resend_api_key']}",
                 "Content-Type": "application/json",
+                "Accept": "application/json",
+                # Custom User-Agent prevents Cloudflare WAF error 1010 on Python-urllib.
+                "User-Agent": "sahil-portfolio/1.0",
             },
         )
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        tls_context = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=12, context=tls_context) as resp:
+            stage = "resend_response"
             if resp.status >= 400:
                 raise DeliveryStageError(
                     stage=stage,
-                    public_message="Email service rejected the delivery request.",
+                    public_message=f"Resend API returned unexpected status HTTP {resp.status}.",
                     error_type="HTTPError",
                     code=resp.status,
                 )
     except DeliveryStageError:
         raise
     except urllib.error.HTTPError as exc:
+        err_name, err_msg = _parse_resend_error(exc)
+        detail_suffix = f": {err_msg}" if err_msg else ""
+        http_status = 422 if exc.code in (400, 422) else status.HTTP_502_BAD_GATEWAY
         raise DeliveryStageError(
             stage="resend_http",
-            public_message="Email API rejected the delivery request. Verify RESEND_API_KEY and sender domain.",
-            error_type=type(exc).__name__,
+            public_message=f"Resend rejected the request (HTTP {exc.code}){detail_suffix}",
+            error_type=err_name or type(exc).__name__,
             code=exc.code,
+            http_status=http_status,
+            safe_detail=err_msg,
+        ) from exc
+    except (urllib.error.URLError, ssl.SSLError, TimeoutError, OSError) as exc:
+        raise DeliveryStageError(
+            stage=stage,
+            public_message="Network or TLS error while contacting the Resend API.",
+            error_type=type(exc).__name__,
+            safe_detail=_sanitize_error_text(str(getattr(exc, "reason", exc))),
         ) from exc
     except Exception as exc:
         raise DeliveryStageError(
             stage=stage,
-            public_message="Unable to reach the email delivery API right now.",
+            public_message="Unexpected error while preparing or sending via Resend.",
             error_type=type(exc).__name__,
         ) from exc
 
@@ -269,7 +339,7 @@ def _allowed_origins() -> list[str]:
 app = FastAPI(
     title="Sahil Shinde Portfolio Contact API",
     description="Serverless-ready FastAPI endpoint for contact form validation and email delivery.",
-    version="1.3.0",
+    version="1.4.0",
 )
 
 app.add_middleware(
@@ -364,13 +434,15 @@ def submit_contact(payload: ContactRequest):
             logger.info("contact_submit_delivered transport=smtp port=%s", cfg["port"])
     except DeliveryStageError as exc:
         logger.error(
-            "contact_submit_failed stage=%s error_type=%s code=%s",
+            "contact_submit_failed stage=%s http_status=%s error_type=%s code=%s detail=%s",
             exc.stage,
+            exc.http_status,
             exc.error_type,
             exc.code,
+            exc.safe_detail or "-",
         )
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            status_code=exc.http_status,
             detail=exc.public_message,
         ) from exc
 
